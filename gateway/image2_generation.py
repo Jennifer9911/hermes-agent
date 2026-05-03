@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -94,6 +95,112 @@ def _source_image_path(source_files: Sequence[Any] | None) -> str:
         if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES:
             return str(path)
     return ""
+
+
+def _sha256_file(path: str | os.PathLike[str]) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _dedupe_files(files: Sequence[str]) -> list[str]:
+    return list(dict.fromkeys(str(Path(item).expanduser()) for item in files if str(item).strip()))
+
+
+def _contains_non_source_file(files: Sequence[str], source_sha256: str) -> bool:
+    if not files:
+        return False
+    if not source_sha256:
+        return True
+    for file_path in files:
+        try:
+            if _sha256_file(file_path) != source_sha256:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _run_delayed_image_download(
+    *,
+    root: Path,
+    env: Mapping[str, str],
+    source_sha256: str,
+    chatgpt_url: str,
+    timeout: int,
+) -> dict[str, Any]:
+    delayed_dir = root / "candidates_delayed"
+    delayed_dir.mkdir(parents=True, exist_ok=True)
+    existing = {str(p) for p in delayed_dir.iterdir() if p.is_file()}
+    sleep_seconds = float(env.get("IMAGE2_DELAYED_DOWNLOAD_SLEEP_SECONDS") or 60)
+    if sleep_seconds > 0:
+        time.sleep(sleep_seconds)
+    cmd = [
+        "opencli",
+        "chatgpt",
+        "image-download",
+        "--all",
+        "true",
+        "--op",
+        str(delayed_dir),
+        "--timeout",
+        str(env.get("IMAGE2_DELAYED_DOWNLOAD_TIMEOUT") or 180),
+        "-f",
+        "json",
+    ]
+    if chatgpt_url:
+        cmd.extend(["--url", chatgpt_url])
+    stdout_path = delayed_dir / "opencli.download.stdout.json"
+    stderr_path = delayed_dir / "opencli.download.stderr.log"
+    started_at = _utc_now()
+    try:
+        proc = subprocess.run(cmd, cwd=str(root), env=dict(env), text=True, capture_output=True, timeout=timeout)
+        stdout_path.write_text(proc.stdout or "", encoding="utf-8")
+        stderr_path.write_text(proc.stderr or "", encoding="utf-8")
+        parsed = _extract_json(proc.stdout)
+        saved = _saved_files_from_rows(parsed)
+        discovered = [
+            str(p)
+            for p in sorted(delayed_dir.iterdir(), key=lambda item: item.stat().st_mtime)
+            if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES and str(p) not in existing
+        ]
+        files = _dedupe_files(saved + discovered)
+        if source_sha256:
+            filtered: list[str] = []
+            for file_path in files:
+                try:
+                    if _sha256_file(file_path) != source_sha256:
+                        filtered.append(file_path)
+                except OSError:
+                    continue
+            files = filtered
+        return {
+            "returncode": proc.returncode,
+            "rows": parsed,
+            "files": files,
+            "link": _first_link(parsed),
+            "stdout_path": str(stdout_path),
+            "stderr_path": str(stderr_path),
+            "started_at": started_at,
+            "completed_at": _utc_now(),
+        }
+    except Exception as exc:  # noqa: BLE001
+        stderr_path.write_text(f"{exc.__class__.__name__}: {exc}", encoding="utf-8")
+        return {
+            "returncode": None,
+            "rows": None,
+            "files": [],
+            "link": "",
+            "stdout_path": str(stdout_path),
+            "stderr_path": str(stderr_path),
+            "error": f"{exc.__class__.__name__}: {exc}",
+            "started_at": started_at,
+            "completed_at": _utc_now(),
+        }
 
 
 def _base_env(environ: Mapping[str, str]) -> dict[str, str]:
@@ -224,6 +331,8 @@ def run_opencli_generation(
     This function treats OpenCLI JSON status as data: exit code 0 with
     `blocked`/`failed` and no file is not success. If an aspect/size option blocks,
     it retries once without the aspect because the live ChatGPT UI is conditional.
+    When immediate generation lands no usable file, it performs one delayed
+    `image-download --all` sweep before declaring failure.
     """
     root = Path(job_dir)
     candidates = root / "candidates"
@@ -233,6 +342,12 @@ def run_opencli_generation(
     opencli_timeout = str(env.get("IMAGE2_OPENCLI_TIMEOUT") or 420)
     title = build_opencli_window_title(job_dir=root, prompt_text=prompt_text, environ=env)
     source_path = _source_image_path(source_files)
+    source_sha256 = ""
+    if source_path:
+        try:
+            source_sha256 = _sha256_file(source_path)
+        except OSError:
+            source_sha256 = ""
     requested_aspect = str(env.get("IMAGE2_OPENCLI_ASPECT") or env.get("IMAGE2_OPENCLI_SIZE") or "").strip()
     attempts: list[dict[str, Any]] = []
     existing_candidates = {str(p) for p in candidates.iterdir() if p.is_file()}
@@ -258,7 +373,7 @@ def run_opencli_generation(
             parsed = _extract_json(proc.stdout)
             saved = _saved_files_from_rows(parsed)
             discovered = [str(p) for p in sorted(candidates.iterdir(), key=lambda item: item.stat().st_mtime) if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES and str(p) not in existing_candidates]
-            saved = list(dict.fromkeys(saved + discovered))
+            saved = _dedupe_files(saved + discovered)
             attempt = {
                 "attempt": index,
                 "aspect": aspect,
@@ -287,15 +402,34 @@ def run_opencli_generation(
                 "completed_at": _utc_now(),
             }
         attempts.append(attempt)
-        if attempt["files"]:
+        if attempt["files"] and _contains_non_source_file(attempt["files"], source_sha256):
             result_status = "saved" if attempt.get("returncode") == 0 else "saved_with_nonzero_exit"
             result = {"status": result_status, "files": attempt["files"], "link": attempt.get("link") or "", "attempts": attempts, "source_file": source_path, "title": title}
             (root / "generation_result.json").write_text(_safe_json(result), encoding="utf-8")
             return result
-        # Only retry aspect-specific failures once without aspect.
         if not aspect:
             break
 
-    result = {"status": "no_file", "files": [], "link": _first_link(attempts[-1].get("rows") if attempts else None), "attempts": attempts, "source_file": source_path, "title": title}
+    delayed_attempt = _run_delayed_image_download(
+        root=root,
+        env=env,
+        source_sha256=source_sha256,
+        chatgpt_url=_first_link(attempts[-1].get("rows") if attempts else None),
+        timeout=timeout,
+    )
+    attempts.append({"attempt": "delayed_download", **delayed_attempt})
+    if delayed_attempt.get("files"):
+        result = {
+            "status": "saved_delayed",
+            "files": delayed_attempt.get("files") or [],
+            "link": delayed_attempt.get("link") or _first_link(attempts[-2].get("rows") if len(attempts) > 1 else None),
+            "attempts": attempts,
+            "source_file": source_path,
+            "title": title,
+        }
+        (root / "generation_result.json").write_text(_safe_json(result), encoding="utf-8")
+        return result
+
+    result = {"status": "no_file", "files": [], "link": _first_link(attempts[-2].get("rows") if len(attempts) > 1 else None), "attempts": attempts, "source_file": source_path, "title": title}
     (root / "generation_result.json").write_text(_safe_json(result), encoding="utf-8")
     return result

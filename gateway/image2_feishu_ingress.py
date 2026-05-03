@@ -65,6 +65,7 @@ _NON_VISUAL_DATA_KEYWORDS = (
     "统计",
 )
 _EXPLICIT_PREFIX_RE = re.compile(r"^\s*/(?:image2|img2|生图|海报)(?:\s|$)", re.I)
+_EXPLICIT_TOKEN_RE = re.compile(r"(?:^|[\s，,。.!！?？;；:：/])/(?:image2|img2|生图|海报)\s*$", re.I)
 
 
 @dataclass(frozen=True)
@@ -176,6 +177,12 @@ def _message_type_value(message_type: Any) -> str:
 
 
 
+def _normalize_visual_request_text(text: str) -> str:
+    raw = str(text or "")
+    cleaned = _EXPLICIT_TOKEN_RE.sub("", raw)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    return cleaned.strip(" \t\r\n，,。.!！?？;；:：")
+
 def _text_appears_to_wait_for_followup_image(text: str) -> bool:
     raw = str(text or "")
     if not raw.strip():
@@ -193,10 +200,12 @@ def should_handle_feishu_visual_request(*, platform: Any, text: str, message_typ
         return False
     raw = text or ""
     normalized = raw.lower()
-    if _EXPLICIT_PREFIX_RE.search(raw):
+    if _EXPLICIT_PREFIX_RE.search(raw) or _EXPLICIT_TOKEN_RE.search(raw):
         return True
     if _message_type_value(message_type) not in {"text", "command", "photo", "document"}:
         return False
+    if _looks_like_split_source_image_edit(raw):
+        return True
     has_visual = any(keyword in normalized or keyword in raw for keyword in _VISUAL_KEYWORDS)
     if not has_visual:
         return False
@@ -573,10 +582,26 @@ _SPLIT_SOURCE_TEXT_MARKERS = (
     "刚才发的图",
     "刚发的图",
     "原图",
+    "这个菜",
+    "这道菜",
+    "这份菜",
+    "这个图",
+    "给你发的这个图",
+    "我给你发的这个图",
+    "用我给你发的这个图",
     "补总标题",
     "补标题",
     "补卖点",
     "修改意见",
+)
+
+
+_IMAGE_EDIT_VERBS = (
+    "修改", "增加", "补", "替换", "调整", "加入", "加上",
+    "抠", "抠图", "抠出来", "抠出",
+    "修", "修图", "修一下", "修饰", "优化",
+    "换背景", "换个背景", "换一个背景", "单独换一个背景",
+    "去背景", "提亮", "提质感", "精修",
 )
 
 
@@ -585,7 +610,7 @@ def _looks_like_split_source_image_edit(text: str) -> bool:
     if not raw.strip():
         return False
     has_marker = any(marker in raw for marker in _SPLIT_SOURCE_TEXT_MARKERS)
-    has_edit_verb = any(verb in raw for verb in ("修改", "增加", "补", "替换", "调整", "加入", "加上"))
+    has_edit_verb = any(verb in raw for verb in _IMAGE_EDIT_VERBS)
     return has_marker and has_edit_verb
 
 
@@ -1013,7 +1038,7 @@ def build_feishu_message_payload(
         "chat_id": chat_id,
         "root_id": root_id or "",
         "thread_id": thread_id or "",
-        "text": event_text,
+        "text": _normalize_visual_request_text(event_text),
         "source_files": collect_image2_source_files(
             event,
             settings=settings,
@@ -1097,91 +1122,9 @@ def find_latest_verified_image2_preview(
             "feishu_image_message_id": str(readback.get("message_id") or ""),
             "chatgpt_url": str(generation.get("link") or generation.get("chatgpt_url") or generation.get("history") or ""),
             "generation_title": str(generation.get("title") or ""),
-            "source_text": str(payload.get("text") or ""),
         }
-    if ids:
-        # When the user replies directly to the delivered preview image in Feishu,
-        # the new message root/thread can be the image message id rather than the
-        # original design request thread id.  In that case, match only by the
-        # exact readback image message id; never fall back to a random chat image.
-        try:
-            with sqlite3.connect(str(db_path)) as conn:
-                conn.row_factory = sqlite3.Row
-                rows = conn.execute(
-                    "SELECT * FROM image2_jobs WHERE chat_id = ? AND status = ? ORDER BY updated_at DESC, created_at DESC LIMIT 80",
-                    (str(chat_id), "readback_verified"),
-                ).fetchall()
-        except sqlite3.Error:
-            rows = []
-        id_set = set(ids)
-        for row in rows:
-            item = dict(row)
-            try:
-                payload = json.loads(str(item.get("payload_json") or "{}"))
-            except json.JSONDecodeError:
-                payload = {}
-            if isinstance(payload, Mapping) and payload.get("print_request"):
-                continue
-            job_dir = Path(str(item.get("job_dir") or ""))
-            result_path = job_dir / "worker_result.json"
-            if not result_path.is_file():
-                continue
-            try:
-                worker_result = json.loads(result_path.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            readback = worker_result.get("delivery_readback") or {}
-            if str(readback.get("message_id") or "") not in id_set:
-                continue
-            contract = worker_result.get("delivery_contract") or {}
-            if contract.get("status") != "ready_to_send":
-                continue
-            image_path = Path(str(contract.get("image_path") or ""))
-            image_sha256 = str(contract.get("image_sha256") or "")
-            if not image_path.is_file() or not image_sha256:
-                continue
-            try:
-                if _sha256_local_file(image_path) != image_sha256:
-                    continue
-            except OSError:
-                continue
-            if readback.get("verified") is not True or readback.get("readback_msg_type") != "image":
-                continue
-            generation = worker_result.get("generation_result") or {}
-            if not generation and (job_dir / "generation_result.json").is_file():
-                try:
-                    loaded_generation = json.loads((job_dir / "generation_result.json").read_text(encoding="utf-8"))
-                    generation = loaded_generation if isinstance(loaded_generation, Mapping) else {}
-                except Exception:
-                    generation = {}
-            return {
-                "task_id": str(item.get("task_id") or ""),
-                "job_dir": str(job_dir),
-                "approved_image_path": str(image_path),
-                "approved_image_sha256": image_sha256,
-                "feishu_image_message_id": str(readback.get("message_id") or ""),
-                "chatgpt_url": str(generation.get("link") or generation.get("chatgpt_url") or generation.get("history") or ""),
-                "generation_title": str(generation.get("title") or ""),
-                "source_text": str(payload.get("text") or ""),
-            }
     return None
 
-
-def print_spec_from_approved_preview_context(approved: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Infer print size from the design request that produced an approved preview."""
-    if not approved:
-        return None
-    for key in ("source_text", "text", "generation_title"):
-        value = str(approved.get(key) or "").strip()
-        if not value:
-            continue
-        spec = parse_print_spec(value, allow_size_only=True)
-        if spec.get("status") == "ok":
-            enriched = dict(spec)
-            enriched["inherited_from_task_id"] = str(approved.get("task_id") or "")
-            enriched["inherited_from"] = "approved_preview_context"
-            return enriched
-    return None
 
 def print_approved_from_source_files(source_files: Iterable[Any]) -> Optional[Dict[str, Any]]:
     """Treat a user-provided Feishu image as the already-approved print source.
@@ -1379,17 +1322,11 @@ def handle_image2_feishu_ingress_event(
     chat_id, root_id, thread_id = canonical_image2_thread_identity(event, settings=loaded)
     print_source_payload: Optional[Dict[str, Any]] = None
     size_only_direct_approved: Optional[Dict[str, Any]] = None
-    context_approved: Optional[Dict[str, Any]] = None
     explicit_print_request = should_handle_print_request(raw_text)
     spec = parse_print_spec(raw_text) if explicit_print_request else {"status": "not_print_request"}
 
     if explicit_print_request and spec.get("status") == "need_clarification":
-        context_approved = find_latest_verified_image2_preview(loaded, chat_id=chat_id, root_id=root_id, thread_id=thread_id)
-        inherited_spec = print_spec_from_approved_preview_context(context_approved)
-        if inherited_spec:
-            spec = inherited_spec
-        else:
-            return str(spec.get("message") or "要出最终印刷稿，需要先补尺寸。")
+        return str(spec.get("message") or "要出最终印刷稿，需要先补尺寸。")
 
     if not explicit_print_request:
         size_only_spec = parse_print_spec(raw_text, allow_size_only=True)
@@ -1404,11 +1341,6 @@ def handle_image2_feishu_ingress_event(
             if size_only_direct_approved:
                 spec = size_only_spec
                 explicit_print_request = True
-            else:
-                context_approved = find_latest_verified_image2_preview(loaded, chat_id=chat_id, root_id=root_id, thread_id=thread_id)
-                if context_approved:
-                    spec = size_only_spec
-                    explicit_print_request = True
 
     if explicit_print_request and spec.get("status") == "ok":
         direct_source_files: list[Any] = list((print_source_payload or {}).get("source_files") or [])
@@ -1416,7 +1348,7 @@ def handle_image2_feishu_ingress_event(
         # user is treating that uploaded image as the final design source.  Do
         # not let an accidental preview generated by an earlier explanatory
         # message override the user-provided source.
-        approved = size_only_direct_approved or context_approved or find_latest_verified_image2_preview(loaded, chat_id=chat_id, root_id=root_id, thread_id=thread_id)
+        approved = size_only_direct_approved or find_latest_verified_image2_preview(loaded, chat_id=chat_id, root_id=root_id, thread_id=thread_id)
         if not approved:
             if print_source_payload is None:
                 try:

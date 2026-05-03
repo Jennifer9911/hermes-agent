@@ -20,8 +20,10 @@ from gateway.image2_generation import (
     _base_env,
     _extract_json,
     _first_link,
+    _run_delayed_image_download,
     _saved_files_from_rows,
     _utc_now,
+    probe_opencli_browser_state,
 )
 
 CommandRunner = Callable[..., Any]
@@ -173,10 +175,17 @@ def reconstruct_print_source_with_chatgpt(
     existing = {str(p) for p in candidates.iterdir() if p.is_file()}
     attempts: list[dict[str, Any]] = []
     source_echo_seen = False
+    active_history = history
+    reconstruction_root = root / "print" / "reconstruction"
+    if not (root / "browser_state.json").is_file():
+        try:
+            probe_opencli_browser_state(job_dir=root, environ=env, timeout=int(environ.get("IMAGE2_BROWSER_PROBE_TIMEOUT") or 60))
+        except Exception:
+            pass
 
     for index, include_file in enumerate((True, False), start=1):
         prompt = base_prompt if include_file else fallback_prompt
-        cmd = _attempt_command(candidates=candidates, opencli_timeout=opencli_timeout, history=history, title=title, approved_image_path=approved, prompt=prompt, include_file=include_file)
+        cmd = _attempt_command(candidates=candidates, opencli_timeout=opencli_timeout, history=active_history, title=title, approved_image_path=approved, prompt=prompt, include_file=include_file)
         stdout_path = candidates / f"opencli.print_reconstruct.attempt{index}.stdout.json"
         stderr_path = candidates / f"opencli.print_reconstruct.attempt{index}.stderr.log"
         started_at = _utc_now()
@@ -217,6 +226,9 @@ def reconstruct_print_source_with_chatgpt(
                 "completed_at": _utc_now(),
             }
         attempts.append(attempt)
+        attempt_link = str(attempt.get("link") or "").strip()
+        if not active_history and attempt_link.startswith("http"):
+            active_history = attempt_link
         for file_text in attempt.get("files", []):
             path = Path(str(file_text)).expanduser()
             if not path.is_file() or path.suffix.lower() not in IMAGE_SUFFIXES:
@@ -240,7 +252,37 @@ def reconstruct_print_source_with_chatgpt(
             return result
         # If grounded upload failed/no-file, retry without file. If no-file fallback also failed, break naturally.
 
+    delayed_attempt = _run_delayed_image_download(
+        root=reconstruction_root,
+        env=env,
+        source_sha256=actual_approved_sha,
+        chatgpt_url=active_history or _first_link(attempts[-1].get("rows") if attempts else None),
+        timeout=timeout,
+    )
+    attempts.append({"attempt": "delayed_download", **delayed_attempt})
+    for file_text in delayed_attempt.get("files", []):
+        path = Path(str(file_text)).expanduser()
+        if not path.is_file() or path.suffix.lower() not in IMAGE_SUFFIXES:
+            continue
+        digest = _sha256_file(path)
+        if digest == actual_approved_sha:
+            source_echo_seen = True
+            continue
+        result = {
+            "status": "pass",
+            "mode": "chatgpt_reconstruction",
+            "image_path": str(path),
+            "image_sha256": digest,
+            "approved_image_path": str(approved),
+            "approved_sha256": actual_approved_sha,
+            "link": str(delayed_attempt.get("link") or active_history or ""),
+            "history": active_history,
+            "attempts": attempts,
+        }
+        result_path.write_text(_safe_json(result), encoding="utf-8")
+        return result
+
     reason = "source_sha_match" if source_echo_seen else "chatgpt_reconstruction_no_candidate"
-    result = {"status": "rejected" if source_echo_seen else "failed", "reason": reason, "mode": "chatgpt_reconstruction", "approved_image_path": str(approved), "approved_sha256": actual_approved_sha, "history": history, "attempts": attempts}
+    result = {"status": "rejected" if source_echo_seen else "failed", "reason": reason, "mode": "chatgpt_reconstruction", "approved_image_path": str(approved), "approved_sha256": actual_approved_sha, "history": active_history, "attempts": attempts}
     result_path.write_text(_safe_json(result), encoding="utf-8")
     return result
