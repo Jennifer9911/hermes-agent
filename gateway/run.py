@@ -8395,6 +8395,70 @@ class GatewayRunner:
                 return self._telegram_topic_root_lobby_message()
             return None
 
+        # ── Feishu data-permission gate ────────────────────────────────
+        # MarketingLab (marketing agent) has no permission to answer
+        # business-data queries (sales, attendance, reports).  Intercept
+        # these before they reach the agent — no tool calls, no drift.
+        # ── Feishu Image2 ingress intercept ────────────────────────────
+        # Route Feishu visual/design requests to Image2 pipeline before
+        # entering the normal agent session.  This keeps design tasks out
+        # of the chat agent entirely — no tool-approval popups, no drift.
+        # Uses _VISUAL_KEYWORDS match (not should_handle_feishu_visual_request)
+        # so plain-text design requests are intercepted too, not just /image2.
+        if source.platform and getattr(source.platform, "value", None) == "feishu":
+            raw_text = (event.text or "")
+            if any(kw in (raw_text or "") for kw in ("海报", "火宫殿", "灯箱", "设计稿", "生图", "出图", "印刷", "定稿")):
+                logger.info("[Image2Ingress] DEBUG: platform match, text contains visual keyword")
+            try:
+                from gateway.image2_feishu_ingress import (
+                    has_feishu_image2_source_media,
+                    handle_image2_feishu_ingress_event,
+                    should_handle_feishu_visual_request,
+                    _VISUAL_KEYWORDS,
+                    _NON_VISUAL_DATA_KEYWORDS,
+                )
+                # Data-permission gate: marketing agent must not handle
+                # business-data queries (sales, attendance, reports, etc.)
+                is_data_query = any(kw in raw_text for kw in _NON_VISUAL_DATA_KEYWORDS)
+                if is_data_query:
+                    adapter = self.adapters.get(source.platform)
+                    if adapter:
+                        await adapter.send(
+                            source.chat_id,
+                            "⚠️ 我没有权限查询经营数据（销售额、客流、考勤、报表等）。请通过门店数据看板或店长入口查询。",
+                        )
+                    return None
+                is_visual = should_handle_feishu_visual_request(
+                    platform=source.platform,
+                    text=raw_text,
+                    message_type=getattr(event, "message_type", "text"),
+                )
+                has_image_source = has_feishu_image2_source_media(event)
+                if is_visual or has_image_source:
+                    logger.info("[Image2Ingress] DIAG: is_visual=%s has_image_source=%s, calling handler via asyncio.to_thread", is_visual, has_image_source)
+                    _img2_ack = await asyncio.to_thread(
+                        handle_image2_feishu_ingress_event, event
+                    )
+                    logger.info("[Image2Ingress] DIAG: handler returned, _img2_ack type=%s", type(_img2_ack).__name__)
+                    if _img2_ack is not None:
+                        adapter = self.adapters.get(source.platform)
+                        if adapter:
+                            reply_to = str(getattr(event, "message_id", "") or "")
+                            if not reply_to.startswith("om_"):
+                                reply_to = str(getattr(event, "reply_to_message_id", "") or "")
+                            if not reply_to.startswith("om_"):
+                                reply_to = str(getattr(source, "thread_id", "") or "")
+                            if not reply_to.startswith("om_"):
+                                reply_to = None
+                            await adapter.send(source.chat_id, _img2_ack, reply_to=reply_to)
+                        return None
+            except Exception as _img2_exc:
+                logger.warning(
+                    "[Image2Ingress] Intercept failed, falling through: %s",
+                    _img2_exc,
+                    exc_info=True,
+                )
+
         # ── Claim this session before any await ───────────────────────
         # Between here and _run_agent registering the real AIAgent, there
         # are numerous await points (hooks, vision enrichment, STT,
